@@ -1,0 +1,3 @@
+[test]
+# Run *.test.ts files under test/. Coverage is opt-in via `bun test --coverage`.
+root = "."
