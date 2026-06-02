@@ -1,15 +1,18 @@
 /**
- * SQLite storage adapter backed by Bun's built-in `bun:sqlite` (zero native deps).
+ * SQLite storage adapter. Runs on any runtime via a small driver abstraction
+ * (see {@link openSqliteDriver}): `bun:sqlite` on Bun, `node:sqlite` on Node
+ * >= 22.5, or `better-sqlite3` as a fallback — all with zero changes to this
+ * adapter or your code.
  *
  * `claimNext` is atomic via a single `UPDATE ... WHERE id = (SELECT ... LIMIT 1)
  * RETURNING *` statement. SQLite serializes writers (a single write transaction
  * at a time), so two workers can never claim the same row.
  *
- * `bun:sqlite` is imported dynamically in {@link SqliteAdapter.init} so that
- * merely importing this module from a non-Bun runtime (or a Postgres-only app)
- * does not hard-fail.
+ * The concrete driver is imported dynamically in {@link SqliteAdapter.init} so
+ * that merely importing this module never hard-fails on a runtime that lacks a
+ * given driver.
  */
-import type { Database, SQLQueryBindings } from "bun:sqlite";
+import { type SqliteDriver, type SqlParam, openSqliteDriver } from "./driver.ts";
 import type {
   AdapterCapabilities,
   ClaimOptions,
@@ -129,50 +132,48 @@ export class SqliteAdapter implements StorageAdapter {
     listenNotify: false,
   };
 
-  private db: Database | null = null;
+  private driver: SqliteDriver | null = null;
   private readonly path: string;
 
   constructor(options: string | SqliteAdapterOptions = {}) {
     this.path = typeof options === "string" ? options : (options.path ?? ":memory:");
   }
 
-  private get conn(): Database {
-    if (!this.db) throw new AdapterError("SqliteAdapter used before init()");
-    return this.db;
+  private get conn(): SqliteDriver {
+    if (!this.driver) throw new AdapterError("SqliteAdapter used before init()");
+    return this.driver;
   }
 
   async init(): Promise<void> {
-    if (this.db) return;
-    const { Database } = await import("bun:sqlite");
-    const db = new Database(this.path, { create: true });
-    db.run(PRAGMAS);
-    db.run(SCHEMA_SQL);
-    db.run(`PRAGMA user_version = ${SCHEMA_VERSION}`);
-    this.db = db;
+    if (this.driver) return;
+    const driver = await openSqliteDriver(this.path);
+    driver.exec(PRAGMAS);
+    driver.exec(SCHEMA_SQL);
+    driver.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
+    this.driver = driver;
   }
 
   close(): Promise<void> {
-    this.db?.close();
-    this.db = null;
+    this.driver?.close();
+    this.driver = null;
     return Promise.resolve();
   }
 
   enqueue(input: NewJobInput): Promise<Job> {
-    const db = this.conn;
     const now = Date.now();
     const runAtMs = input.runAt.getTime();
     const status: JobStatus = runAtMs > now ? "delayed" : "pending";
 
     // Honor idempotency: return the existing job if the key already exists.
     if (input.idempotencyKey != null) {
-      const existing = db
-        .query<JobRow, [string]>(`SELECT * FROM jobs WHERE idempotency_key = ?`)
-        .get(input.idempotencyKey);
+      const existing = this.conn
+        .prepare(`SELECT * FROM jobs WHERE idempotency_key = ?`)
+        .get<JobRow>([input.idempotencyKey]);
       if (existing) return Promise.resolve(rowToJob(existing));
     }
 
-    const row = db
-      .query<JobRow, SQLQueryBindings[]>(
+    const row = this.conn
+      .prepare(
         `INSERT INTO jobs
            (id, name, payload, status, priority, attempts, max_attempts,
             run_at, lease_expires_at, locked_by, last_error, schedule_id,
@@ -180,7 +181,7 @@ export class SqliteAdapter implements StorageAdapter {
          VALUES (?, ?, ?, ?, ?, 0, ?, ?, NULL, NULL, NULL, ?, ?, ?, ?)
          RETURNING *`,
       )
-      .get(
+      .get<JobRow>([
         newId(),
         input.name,
         JSON.stringify(input.payload ?? null),
@@ -192,21 +193,26 @@ export class SqliteAdapter implements StorageAdapter {
         input.idempotencyKey ?? null,
         now,
         now,
-      )!;
+      ])!;
     return Promise.resolve(rowToJob(row));
   }
 
   claimNext(opts: ClaimOptions): Promise<Job | null> {
-    const db = this.conn;
     const nowMs = opts.now.getTime();
     const hasNames = opts.names != null && opts.names.length > 0;
     const nameClause = hasNames
       ? `AND name IN (${opts.names!.map(() => "?").join(", ")})`
       : "";
 
-    const selectParams: SQLQueryBindings[] = [nowMs, ...(hasNames ? opts.names! : [])];
-    const row = db
-      .query<JobRow, SQLQueryBindings[]>(
+    const params: SqlParam[] = [
+      opts.leaseUntil.getTime(),
+      opts.instanceId,
+      nowMs,
+      nowMs,
+      ...(hasNames ? opts.names! : []),
+    ];
+    const row = this.conn
+      .prepare(
         `UPDATE jobs
            SET status = 'active',
                attempts = attempts + 1,
@@ -223,17 +229,18 @@ export class SqliteAdapter implements StorageAdapter {
          )
          RETURNING *`,
       )
-      .get(opts.leaseUntil.getTime(), opts.instanceId, nowMs, ...selectParams);
+      .get<JobRow>(params);
     return Promise.resolve(row ? rowToJob(row) : null);
   }
 
   markCompleted(jobId: string, finishedAt: Date): Promise<void> {
-    this.conn.run(
-      `UPDATE jobs
-         SET status = 'completed', lease_expires_at = NULL, locked_by = NULL, updated_at = ?
-       WHERE id = ?`,
-      [finishedAt.getTime(), jobId],
-    );
+    this.conn
+      .prepare(
+        `UPDATE jobs
+           SET status = 'completed', lease_expires_at = NULL, locked_by = NULL, updated_at = ?
+         WHERE id = ?`,
+      )
+      .run([finishedAt.getTime(), jobId]);
     return Promise.resolve();
   }
 
@@ -241,38 +248,41 @@ export class SqliteAdapter implements StorageAdapter {
     const nextMs = args.nextRunAt.getTime();
     // Compare against the clock-derived finish time, not wall time.
     const status: JobStatus = nextMs > args.finishedAt.getTime() ? "delayed" : "pending";
-    this.conn.run(
-      `UPDATE jobs
-         SET status = ?, run_at = ?, last_error = ?,
-             lease_expires_at = NULL, locked_by = NULL, updated_at = ?
-       WHERE id = ?`,
-      [status, nextMs, args.error, args.finishedAt.getTime(), args.jobId],
-    );
+    this.conn
+      .prepare(
+        `UPDATE jobs
+           SET status = ?, run_at = ?, last_error = ?,
+               lease_expires_at = NULL, locked_by = NULL, updated_at = ?
+         WHERE id = ?`,
+      )
+      .run([status, nextMs, args.error, args.finishedAt.getTime(), args.jobId]);
     return Promise.resolve();
   }
 
   markFailedTerminal(args: FailTerminalArgs): Promise<void> {
-    this.conn.run(
-      `UPDATE jobs
-         SET status = 'failed', last_error = ?,
-             lease_expires_at = NULL, locked_by = NULL, updated_at = ?
-       WHERE id = ?`,
-      [args.error, args.finishedAt.getTime(), args.jobId],
-    );
+    this.conn
+      .prepare(
+        `UPDATE jobs
+           SET status = 'failed', last_error = ?,
+               lease_expires_at = NULL, locked_by = NULL, updated_at = ?
+         WHERE id = ?`,
+      )
+      .run([args.error, args.finishedAt.getTime(), args.jobId]);
     return Promise.resolve();
   }
 
   recoverStalled(now: Date): Promise<number> {
     const nowMs = now.getTime();
     // Past-due jobs go back to 'pending'; future-dated (rare) back to 'delayed'.
-    const result = this.conn.run(
-      `UPDATE jobs
-         SET status = CASE WHEN run_at > ? THEN 'delayed' ELSE 'pending' END,
-             lease_expires_at = NULL, locked_by = NULL, updated_at = ?
-       WHERE status = 'active' AND lease_expires_at < ?`,
-      [nowMs, nowMs, nowMs],
-    );
-    return Promise.resolve(result.changes);
+    const { changes } = this.conn
+      .prepare(
+        `UPDATE jobs
+           SET status = CASE WHEN run_at > ? THEN 'delayed' ELSE 'pending' END,
+               lease_expires_at = NULL, locked_by = NULL, updated_at = ?
+         WHERE status = 'active' AND lease_expires_at < ?`,
+      )
+      .run([nowMs, nowMs, nowMs]);
+    return Promise.resolve(changes);
   }
 
   recordAttemptStart(args: {
@@ -281,11 +291,12 @@ export class SqliteAdapter implements StorageAdapter {
     startedAt: Date;
   }): Promise<string> {
     const id = newId();
-    this.conn.run(
-      `INSERT INTO job_attempts (id, job_id, attempt, status, started_at)
-       VALUES (?, ?, ?, 'failed', ?)`,
-      [id, args.jobId, args.attempt, args.startedAt.getTime()],
-    );
+    this.conn
+      .prepare(
+        `INSERT INTO job_attempts (id, job_id, attempt, status, started_at)
+         VALUES (?, ?, ?, 'failed', ?)`,
+      )
+      .run([id, args.jobId, args.attempt, args.startedAt.getTime()]);
     return Promise.resolve(id);
   }
 
@@ -295,48 +306,59 @@ export class SqliteAdapter implements StorageAdapter {
     error: string | null;
     finishedAt: Date;
   }): Promise<void> {
-    this.conn.run(
-      `UPDATE job_attempts
-         SET status = ?, error = ?, finished_at = ?,
-             duration_ms = ? - started_at
-       WHERE id = ?`,
-      [args.status, args.error, args.finishedAt.getTime(), args.finishedAt.getTime(), args.attemptId],
-    );
+    this.conn
+      .prepare(
+        `UPDATE job_attempts
+           SET status = ?, error = ?, finished_at = ?,
+               duration_ms = ? - started_at
+         WHERE id = ?`,
+      )
+      .run([args.status, args.error, args.finishedAt.getTime(), args.finishedAt.getTime(), args.attemptId]);
     return Promise.resolve();
   }
 
   upsertSchedule(input: NewScheduleInput): Promise<ScheduleRecord> {
-    const db = this.conn;
-    const existing = db
-      .query<ScheduleRow, [string]>(`SELECT * FROM schedules WHERE name = ?`)
-      .get(input.name);
+    const existing = this.conn
+      .prepare(`SELECT * FROM schedules WHERE name = ?`)
+      .get<ScheduleRow>([input.name]);
 
     if (existing) {
-      const row = db
-        .query<ScheduleRow, SQLQueryBindings[]>(
+      const row = this.conn
+        .prepare(
           `UPDATE schedules
              SET cron = ?, payload = ?, next_run_at = ?, enabled = 1
            WHERE id = ?
            RETURNING *`,
         )
-        .get(input.cron, JSON.stringify(input.payload ?? null), input.nextRunAt.getTime(), existing.id)!;
+        .get<ScheduleRow>([
+          input.cron,
+          JSON.stringify(input.payload ?? null),
+          input.nextRunAt.getTime(),
+          existing.id,
+        ])!;
       return Promise.resolve(rowToSchedule(row));
     }
 
-    const row = db
-      .query<ScheduleRow, SQLQueryBindings[]>(
+    const row = this.conn
+      .prepare(
         `INSERT INTO schedules (id, name, cron, payload, next_run_at, last_run_at, locked_by, locked_until, enabled)
          VALUES (?, ?, ?, ?, ?, NULL, NULL, NULL, 1)
          RETURNING *`,
       )
-      .get(newId(), input.name, input.cron, JSON.stringify(input.payload ?? null), input.nextRunAt.getTime())!;
+      .get<ScheduleRow>([
+        newId(),
+        input.name,
+        input.cron,
+        JSON.stringify(input.payload ?? null),
+        input.nextRunAt.getTime(),
+      ])!;
     return Promise.resolve(rowToSchedule(row));
   }
 
   claimDueSchedule(opts: ClaimScheduleOptions): Promise<ScheduleRecord | null> {
     const nowMs = opts.now.getTime();
     const row = this.conn
-      .query<ScheduleRow, SQLQueryBindings[]>(
+      .prepare(
         `UPDATE schedules
            SET locked_by = ?, locked_until = ?
          WHERE id = (
@@ -349,7 +371,7 @@ export class SqliteAdapter implements StorageAdapter {
          )
          RETURNING *`,
       )
-      .get(opts.instanceId, opts.lockUntil.getTime(), nowMs, nowMs);
+      .get<ScheduleRow>([opts.instanceId, opts.lockUntil.getTime(), nowMs, nowMs]);
     return Promise.resolve(row ? rowToSchedule(row) : null);
   }
 
@@ -358,37 +380,38 @@ export class SqliteAdapter implements StorageAdapter {
     nextRunAt: Date;
     lastRunAt: Date;
   }): Promise<void> {
-    this.conn.run(
-      `UPDATE schedules
-         SET next_run_at = ?, last_run_at = ?, locked_by = NULL, locked_until = NULL
-       WHERE id = ?`,
-      [args.nextRunAt.getTime(), args.lastRunAt.getTime(), args.scheduleId],
-    );
+    this.conn
+      .prepare(
+        `UPDATE schedules
+           SET next_run_at = ?, last_run_at = ?, locked_by = NULL, locked_until = NULL
+         WHERE id = ?`,
+      )
+      .run([args.nextRunAt.getTime(), args.lastRunAt.getTime(), args.scheduleId]);
     return Promise.resolve();
   }
 
   listSchedules(): Promise<ScheduleRecord[]> {
-    const rows = this.conn.query<ScheduleRow, []>(`SELECT * FROM schedules ORDER BY name ASC`).all();
+    const rows = this.conn
+      .prepare(`SELECT * FROM schedules ORDER BY name ASC`)
+      .all<ScheduleRow>();
     return Promise.resolve(rows.map(rowToSchedule));
   }
 
   getJob(id: string): Promise<Job | null> {
-    const row = this.conn.query<JobRow, [string]>(`SELECT * FROM jobs WHERE id = ?`).get(id);
+    const row = this.conn.prepare(`SELECT * FROM jobs WHERE id = ?`).get<JobRow>([id]);
     return Promise.resolve(row ? rowToJob(row) : null);
   }
 
   getAttempts(jobId: string): Promise<JobAttempt[]> {
     const rows = this.conn
-      .query<AttemptRow, [string]>(
-        `SELECT * FROM job_attempts WHERE job_id = ? ORDER BY attempt ASC, started_at ASC`,
-      )
-      .all(jobId);
+      .prepare(`SELECT * FROM job_attempts WHERE job_id = ? ORDER BY attempt ASC, started_at ASC`)
+      .all<AttemptRow>([jobId]);
     return Promise.resolve(rows.map(rowToAttempt));
   }
 
   listJobs(filter: JobFilter): Promise<Job[]> {
     const where: string[] = [];
-    const params: SQLQueryBindings[] = [];
+    const params: SqlParam[] = [];
 
     if (filter.status) {
       const statuses = Array.isArray(filter.status) ? filter.status : [filter.status];
@@ -413,16 +436,14 @@ export class SqliteAdapter implements StorageAdapter {
       ` ORDER BY ${orderColumn} ${dir} LIMIT ? OFFSET ?`;
     params.push(limit, offset);
 
-    const rows = this.conn.query<JobRow, SQLQueryBindings[]>(sql).all(...params);
+    const rows = this.conn.prepare(sql).all<JobRow>(params);
     return Promise.resolve(rows.map(rowToJob));
   }
 
   countByStatus(): Promise<QueueStats> {
     const rows = this.conn
-      .query<{ status: JobStatus; n: number }, []>(
-        `SELECT status, COUNT(*) AS n FROM jobs GROUP BY status`,
-      )
-      .all();
+      .prepare(`SELECT status, COUNT(*) AS n FROM jobs GROUP BY status`)
+      .all<{ status: JobStatus; n: number }>();
     const stats = emptyStats();
     for (const { status, n } of rows) {
       stats[status] += n;
@@ -432,22 +453,24 @@ export class SqliteAdapter implements StorageAdapter {
   }
 
   requeueJob(id: string, now: Date): Promise<boolean> {
-    const result = this.conn.run(
-      `UPDATE jobs
-         SET status = 'pending', run_at = ?, lease_expires_at = NULL,
-             locked_by = NULL, last_error = NULL, updated_at = ?
-       WHERE id = ? AND status IN ('failed', 'cancelled')`,
-      [now.getTime(), now.getTime(), id],
-    );
-    return Promise.resolve(result.changes > 0);
+    const { changes } = this.conn
+      .prepare(
+        `UPDATE jobs
+           SET status = 'pending', run_at = ?, lease_expires_at = NULL,
+               locked_by = NULL, last_error = NULL, updated_at = ?
+         WHERE id = ? AND status IN ('failed', 'cancelled')`,
+      )
+      .run([now.getTime(), now.getTime(), id]);
+    return Promise.resolve(changes > 0);
   }
 
   cancelJob(id: string): Promise<boolean> {
-    const result = this.conn.run(
-      `UPDATE jobs SET status = 'cancelled', updated_at = ?
-       WHERE id = ? AND status IN ('pending', 'delayed')`,
-      [Date.now(), id],
-    );
-    return Promise.resolve(result.changes > 0);
+    const { changes } = this.conn
+      .prepare(
+        `UPDATE jobs SET status = 'cancelled', updated_at = ?
+         WHERE id = ? AND status IN ('pending', 'delayed')`,
+      )
+      .run([Date.now(), id]);
+    return Promise.resolve(changes > 0);
   }
 }

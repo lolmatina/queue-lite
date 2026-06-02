@@ -3,6 +3,12 @@
  * persisted. Intended for tests and ephemeral workloads. Because JavaScript is
  * single-threaded, claim operations are trivially atomic — no row locking needed.
  *
+ * Single-process only: state lives in this instance's memory, so it is NOT shared
+ * across processes. A worker started in a separate process gets its own empty
+ * store and will never see jobs enqueued elsewhere. (Multiple `Queue` instances
+ * in the SAME process can share one `MemoryAdapter` instance.) To run a worker as
+ * a separate process, use the SQLite or Postgres adapter instead.
+ *
  * It is the reference implementation: SQLite and Postgres adapters must exhibit
  * identical behaviour under the shared conformance suite.
  */

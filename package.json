@@ -1,11 +1,19 @@
 {
-  "name": "queue-lite",
+  "name": "@lomatina/queue-lite",
   "author": {
     "email": "almat.orazali02@gmail.com",
     "name": "Almat Orazali",
     "url": "https://github.com/lolmatina"
   },
   "version": "0.1.0",
+  "repository": { 
+    "type": "git", 
+    "url": "git+https://github.com/lolmatina/queue-lite.git" 
+  },
+  "bugs": { 
+    "url": "https://github.com/lolmatina/queue-lite/issues" 
+  },
+  "homepage": "https://github.com/lolmatina/queue-lite#readme",
   "description": "TypeScript-first, durable job queue for Node/Bun. No Redis — uses the database you already have (SQLite, Postgres, or in-memory).",
   "type": "module",
   "sideEffects": false,
@@ -68,14 +76,18 @@
     "typecheck": "bunx tsc --noEmit",
     "test": "bun test",
     "example": "bun run examples/basic.ts",
-    "lint:publish": "bunx publint && bunx --bun @arethetypeswrong/cli --pack",
+    "lint:publish": "bunx publint && bunx --bun @arethetypeswrong/cli --pack --profile esm-only",
     "prepublishOnly": "bun run typecheck && bun test && bun run build"
   },
   "peerDependencies": {
+    "better-sqlite3": "*",
     "postgres": "^3",
     "zod": "^3.23 || ^4"
   },
   "peerDependenciesMeta": {
+    "better-sqlite3": {
+      "optional": true
+    },
     "postgres": {
       "optional": true
     }

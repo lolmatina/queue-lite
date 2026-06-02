@@ -74,6 +74,39 @@ new MemoryAdapter();                      // tests
 
 Switching backends changes only this one line — your job code is unchanged.
 
+### Separate worker processes
+
+Because jobs live in the storage backend, a producer and a worker can run as
+separate processes (or machines) as long as they share storage:
+
+| Backend | Shared across processes? | Use for |
+|---|---|---|
+| `MemoryAdapter` | No — state is in-process only | Tests, single-process apps |
+| `SqliteAdapter` | Yes, same machine (shared file) | Single-host producer + worker(s) |
+| `PostgresAdapter` | Yes, across machines | Multi-server / horizontal scale |
+
+> [!IMPORTANT]
+> `MemoryAdapter` does **not** work with a separate worker process. Each process
+> gets its own empty in-memory store, so a worker started in a different process
+> never sees jobs enqueued elsewhere. (Two `Queue` instances *in the same process*
+> can share one `MemoryAdapter` instance.) To run a worker as a separate process,
+> use `SqliteAdapter` (same machine) or `PostgresAdapter` (any machine).
+
+## Runtime support
+
+The library runs on both Bun and Node. The SQLite adapter picks a driver
+automatically:
+
+| Runtime | SQLite driver | Notes |
+|---|---|---|
+| Bun | `bun:sqlite` | Built-in, zero deps |
+| Node >= 22.5 | `node:sqlite` | Built-in (older versions need `--experimental-sqlite`) |
+| Any Node | `better-sqlite3` | Fallback, used if installed |
+
+So `new SqliteAdapter("queue.db")` works the same on Bun and Node. On older Node
+without `node:sqlite`, `bun add better-sqlite3` (an optional peer) and it is used
+automatically. The Postgres and in-memory backends have no runtime constraints.
+
 ## Scheduling, delays, priorities
 
 ```ts
